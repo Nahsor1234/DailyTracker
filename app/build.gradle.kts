@@ -21,7 +21,17 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8 optimisation and shrinking: the Compose performance guide recommends judging
+            // smoothness on a release build, and the debug build is noticeably slower.
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            // Signed with the same key as the debug build, so the release APK installs over the
+            // existing app without uninstalling it (CI loads the permanent key into this keystore).
+            signingConfig = signingConfigs.getByName("debug")
         }
     }
 
