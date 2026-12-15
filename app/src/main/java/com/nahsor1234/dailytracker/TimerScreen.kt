@@ -14,10 +14,8 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -232,12 +230,16 @@ private fun DotField(
         wave.snapTo(0f)
         if (finished) wave.animateTo(WAVE_END, tween(1400, easing = LinearEasing))
     }
-    val breath by rememberInfiniteTransition(label = "finish-breath").animateFloat(
-        initialValue = 0f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(1500), RepeatMode.Reverse),
-        label = "finish-breath-value"
-    )
+    // Only runs once the countdown has finished (the only time it is drawn). The Timer screen stays
+    // composed after its first visit, so an always-on infinite transition would keep the frame
+    // clock ticking on every frame even while Progress is on screen.
+    val breath = remember { Animatable(0f) }
+    LaunchedEffect(finished) {
+        if (finished) {
+            breath.snapTo(0f)
+            breath.animateTo(1f, infiniteRepeatable(tween(1500), RepeatMode.Reverse))
+        }
+    }
     // The ripple eases in when the timer starts and relaxes when it stops, so a paused field is calm.
     val ripple by animateFloatAsState(
         targetValue = if (running && !finished) 1f else 0f,
@@ -287,7 +289,7 @@ private fun DotField(
                 ringWave[ring] = rippleAmp * sin(2f * PI.toFloat() * (ring * RIPPLE_FREQ - seconds * RIPPLE_SPEED))
             }
         }
-        val breathe = if (finished && w >= WAVE_END) 0.92f + 0.08f * breath else 1f
+        val breathe = if (finished && w >= WAVE_END) 0.92f + 0.08f * breath.value else 1f
 
         // Soft ambient glow behind the field gives depth without a hard container.
         drawCircle(
@@ -516,28 +518,43 @@ internal fun TimerScreen(modifier: Modifier = Modifier, active: Boolean = true) 
         )
     }
 
-    val watchElapsed = watchElapsedBase +
-        if (watchRunning) (now - watchStartedAt).coerceAtLeast(0L) else 0L
-    val remaining = if (countdownRunning)
-        (countdownDeadline - now).coerceAtLeast(0L) else remainingBase
+    // Lambdas, read only inside the small readout composables below. Reading the ticking `now`
+    // here in the body made the whole screen recompose about 20 times a second while a timer ran.
+    val watchElapsed: () -> Long = {
+        watchElapsedBase + if (watchRunning) (now - watchStartedAt).coerceAtLeast(0L) else 0L
+    }
+    val remaining: () -> Long = {
+        if (countdownRunning) (countdownDeadline - now).coerceAtLeast(0L) else remainingBase
+    }
 
-    LaunchedEffect(countdownRunning, remaining) {
-        if (countdownRunning && remaining <= 0L) {
-            val overdue = SystemClock.elapsedRealtime() - countdownDeadline
-            remainingBase = 0L
-            countdownRunning = false
-            finished = true
-            // Only take over from the system alarm while the app is actually on screen. In the
-            // background the system alarm (ringing service + notification with a Stop button) is
-            // already handling it; cancelling it here is what used to leave the sound playing with
-            // no notification to stop it.
-            if (TimerAlertState.appInForeground) {
-                TimerAlerts.cancel(context)
-                TimerAlerts.dismissNotification(context)
-                if (overdue < 3_000L) {
-                    haptics.confirm()
-                    TimerAlarmPlayer.start(context, alertSettings)
-                }
+    // Finishes the countdown at its deadline. Keyed to the deadline instead of the ticking
+    // remaining time, so it does not restart on every tick and does not need the screen to
+    // recompose. If the deadline has already passed (e.g. restored after the app was closed) it
+    // finishes immediately, exactly as before.
+    LaunchedEffect(countdownRunning, countdownDeadline) {
+        if (!countdownRunning) return@LaunchedEffect
+        while (SystemClock.elapsedRealtime() < countdownDeadline) {
+            delay((countdownDeadline - SystemClock.elapsedRealtime()).coerceAtLeast(1L))
+        }
+        // Pause/reset sets countdownRunning to false and the deadline to 0 on the same frame this
+        // wait can end. The effect is only cancelled when the screen recomposes, so check the live
+        // state again and never "finish" a countdown the user just paused.
+        if (!countdownRunning) return@LaunchedEffect
+
+        val overdue = SystemClock.elapsedRealtime() - countdownDeadline
+        remainingBase = 0L
+        countdownRunning = false
+        finished = true
+        // Only take over from the system alarm while the app is actually on screen. In the
+        // background the system alarm (ringing service + notification with a Stop button) is
+        // already handling it; cancelling it here is what used to leave the sound playing with
+        // no notification to stop it.
+        if (TimerAlertState.appInForeground) {
+            TimerAlerts.cancel(context)
+            TimerAlerts.dismissNotification(context)
+            if (overdue < 3_000L) {
+                haptics.confirm()
+                TimerAlarmPlayer.start(context, alertSettings)
             }
         }
     }
@@ -602,12 +619,13 @@ internal fun TimerScreen(modifier: Modifier = Modifier, active: Boolean = true) 
                     totalMillis = null,
                     modifier = Modifier.size(296.dp)
                 )
-                val (main, tenths) = splitStopwatch(watchElapsed)
-                TimeReadout(main, tenths, if (watchRunning) "MEASURING" else "READY")
+                StopwatchReadout(elapsed = watchElapsed, running = watchRunning)
                 Spacer(Modifier.height(32.dp))
                 TimerControls(
                     isRunning = watchRunning,
-                    canReset = watchRunning || watchElapsed > 0L,
+                    // Not running means elapsed == watchElapsedBase, so this is the same test
+                    // without reading the ticking clock here.
+                    canReset = watchRunning || watchElapsedBase > 0L,
                     startEnabled = true,
                     onStartPause = {
                         if (watchRunning) {
@@ -646,22 +664,16 @@ internal fun TimerScreen(modifier: Modifier = Modifier, active: Boolean = true) 
                     totalMillis = configuredMillis,
                     modifier = Modifier.size(296.dp)
                 )
-                TimeReadout(
-                    main = formatCountdown(remaining),
-                    tenths = null,
-                    status = when {
-                        finished -> "TIME IS UP"
-                        countdownRunning -> "STAY FOCUSED"
-                        else -> "SET A DURATION"
-                    }
-                )
+                CountdownReadout(remaining = remaining, running = countdownRunning, finished = finished)
                 Spacer(Modifier.height(24.dp))
                 DurationPicker(minutesText, !countdownRunning, onMinutesChange)
                 Spacer(Modifier.height(28.dp))
                 TimerControls(
                     isRunning = countdownRunning,
-                    canReset = countdownRunning || finished || remaining != configuredMillis,
-                    startEnabled = countdownRunning || remaining > 0L,
+                    // Not running means remaining == remainingBase (same tests as before, without
+                    // reading the ticking clock in this screen's body).
+                    canReset = countdownRunning || finished || remainingBase != configuredMillis,
+                    startEnabled = countdownRunning || remainingBase > 0L,
                     onStartPause = {
                         if (countdownRunning) {
                             remainingBase = (countdownDeadline - SystemClock.elapsedRealtime()).coerceAtLeast(0L)
@@ -841,6 +853,29 @@ private fun AlertToggleRow(
             )
         )
     }
+}
+
+/**
+ * The ticking clock is read here, not in [TimerScreen], so each 50 ms tick recomposes only the
+ * digits and not the whole screen. These emit straight into the parent column, like [TimeReadout].
+ */
+@Composable
+private fun StopwatchReadout(elapsed: () -> Long, running: Boolean) {
+    val (main, tenths) = splitStopwatch(elapsed())
+    TimeReadout(main, tenths, if (running) "MEASURING" else "READY")
+}
+
+@Composable
+private fun CountdownReadout(remaining: () -> Long, running: Boolean, finished: Boolean) {
+    TimeReadout(
+        main = formatCountdown(remaining()),
+        tenths = null,
+        status = when {
+            finished -> "TIME IS UP"
+            running -> "STAY FOCUSED"
+            else -> "SET A DURATION"
+        }
+    )
 }
 
 @Composable

@@ -12,11 +12,9 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateIntAsState
 import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -1136,12 +1134,18 @@ private fun DescriptionField(value: String, onValueChange: (String) -> Unit) {
 @Composable
 private fun SaveIndicator(saveState: SaveState) {
     val scheme = MaterialTheme.colorScheme
-    val pulse by rememberInfiniteTransition(label = "save-pulse").animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(tween(650), RepeatMode.Reverse),
-        label = "save-pulse-value"
-    )
+    // The pulse only runs while a save is in progress. An always-on infinite transition keeps the
+    // frame clock ticking on every frame for as long as the editor is on screen.
+    val saving = saveState == SaveState.SAVING
+    val pulse = remember { Animatable(1f) }
+    LaunchedEffect(saving) {
+        if (saving) {
+            pulse.snapTo(0.35f)
+            pulse.animateTo(1f, infiniteRepeatable(tween(650), RepeatMode.Reverse))
+        } else {
+            pulse.snapTo(1f)
+        }
+    }
     val dotColor by animateColorAsState(
         targetValue = when (saveState) {
             SaveState.IDLE -> scheme.onSurfaceVariant.copy(alpha = 0.5f)
@@ -1162,7 +1166,7 @@ private fun SaveIndicator(saveState: SaveState) {
     Row(verticalAlignment = Alignment.CenterVertically) {
         Box(
             Modifier.size(8.dp)
-                .graphicsLayer { alpha = if (saveState == SaveState.SAVING) pulse else 1f }
+                .graphicsLayer { alpha = if (saving) pulse.value else 1f }
                 .background(dotColor, CircleShape)
         )
         Spacer(Modifier.width(8.dp))
